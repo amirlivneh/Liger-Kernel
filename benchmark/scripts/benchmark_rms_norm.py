@@ -47,6 +47,11 @@ def setup_rms_norm(input: SingleBenchmarkRunInput):
         hidden_size = cfg["hidden_size"]
         dtype = cfg["dtype"]
 
+    if cfg.get("qk_norm"):
+        # Per-head QK-norm (Qwen3, Gemma3, OLMo2, ...): every head's head_dim slice of each token is a row.
+        seq_len = seq_len * cfg["num_attention_heads"]
+        hidden_size = cfg["head_dim"]
+
     eps = cfg["eps"]
     x = torch.randn(
         seq_len,
@@ -100,19 +105,39 @@ if __name__ == "__main__":
             overwrite=args.overwrite,
         )
 
-    common_configs["kernel_providers"] = ["huggingface", "liger"]
+    sweeps = [common_configs]
+    if args.sweep_mode != "model_config":
+        qk_norm_configs = build_token_length_sweep(
+            kernel_name="rms_norm_qk_norm",
+            probe_x=probe_seq_len,
+            model=model,
+            setup_fn=setup_rms_norm,
+            model_keys=["head_dim", "num_attention_heads", "dtype"],
+            extra_configs={
+                "eps": 1e-6,
+                "qk_norm": True,
+            },
+            scale_dim="T",
+            x_label="Sequence length",
+            probe_provider="huggingface",
+            overwrite=args.overwrite,
+        )
+        sweeps.append(qk_norm_configs)
 
-    run_benchmarks(
-        bench_test_fn=build_speed_bench_fn(setup_rms_norm),
-        kernel_operation_modes=["forward", "backward", "full"],
-        metric_name="speed",
-        metric_unit="ms",
-        **common_configs,
-    )
-    run_benchmarks(
-        bench_test_fn=build_memory_bench_fn(setup_rms_norm),
-        kernel_operation_modes=["full"],
-        metric_name="memory",
-        metric_unit="MB",
-        **common_configs,
-    )
+    for configs in sweeps:
+        configs["kernel_providers"] = ["huggingface", "liger"]
+
+        run_benchmarks(
+            bench_test_fn=build_speed_bench_fn(setup_rms_norm),
+            kernel_operation_modes=["forward", "backward", "full"],
+            metric_name="speed",
+            metric_unit="ms",
+            **configs,
+        )
+        run_benchmarks(
+            bench_test_fn=build_memory_bench_fn(setup_rms_norm),
+            kernel_operation_modes=["full"],
+            metric_name="memory",
+            metric_unit="MB",
+            **configs,
+        )
