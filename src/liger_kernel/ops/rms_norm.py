@@ -446,6 +446,33 @@ _str_to_casting_mode = {
 }
 
 
+# Launch policies for CUDA, found by a genetic-programming search over decision trees
+# (features: BLOCK_SIZE, row bytes, n_rows; leaves: row vs. blocked kernel, BLOCK_ROW,
+# num_warps, grid size) scored against measured kernel timings across hidden sizes 64-16384,
+# 512-262144 rows, bf16/fp32. Shapes where no tree beat the previous heuristic keep it.
+# When the whole row fits in a few hundred bytes, the one-row-per-program kernels are
+# latency bound; processing BLOCK_ROW rows per program amortizes it regardless of n_rows.
+def _use_block_rms_norm_forward(X, n_rows, BLOCK_SIZE, row_mode):
+    if row_mode:
+        return False
+    if BLOCK_SIZE <= 256 and n_rows >= 4096 * 8:
+        return True
+    return X.device.type == "cuda" and BLOCK_SIZE * X.element_size() <= 512
+
+
+def _rms_norm_backward_launch_config(X, n_rows, BLOCK_SIZE, num_warps, row_mode):
+    """Returns (BLOCK_ROW, num_warps); BLOCK_ROW is None for the one-row-per-iteration kernel."""
+    if row_mode:
+        return None, num_warps
+    if X.device.type == "cuda" and BLOCK_SIZE <= 2048:
+        if BLOCK_SIZE <= 128:
+            return 32, 4
+        return (16 if BLOCK_SIZE * X.element_size() <= 1024 else 4), 4
+    if BLOCK_SIZE <= 256 and n_rows >= 4096 * 8:
+        return 16, num_warps
+    return None, num_warps
+
+
 def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
     if not isinstance(casting_mode, int):
         assert casting_mode in _str_to_casting_mode, f"Invalid casting mode: {casting_mode}"
@@ -479,7 +506,7 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
     if X.device.type == "xpu":
         set_large_grf_mode(kernel_args)
     with device_context(X.device):
-        if BLOCK_SIZE > 256 or n_rows < 4096 * 8 or row_mode:
+        if not _use_block_rms_norm_forward(X, n_rows, BLOCK_SIZE, row_mode):
             _rms_norm_forward_kernel[(n_rows,)](
                 Y,
                 Y.stride(0),
@@ -555,7 +582,10 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
     if in_place is True:
         dX = dY
     else:
-        dX = torch.zeros_like(dY)
+        # Both backward kernels write every element of dX, so no zero-fill is needed.
+        dX = torch.empty_like(dY)
+
+    BLOCK_ROW, num_warps = _rms_norm_backward_launch_config(X, n_rows, BLOCK_SIZE, num_warps, row_mode)
 
     # XPU-specific optimization
     kernel_args = {}
@@ -563,7 +593,7 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
         set_large_grf_mode(kernel_args)
 
     with device_context(X.device):
-        if BLOCK_SIZE > 256 or n_rows < 4096 * 8 or row_mode:
+        if BLOCK_ROW is None:
             _rms_norm_backward_kernel[grid](
                 dY,
                 dY.stride(0),
@@ -590,7 +620,6 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
                 **kernel_args,  # XPU-specific optimization
             )
         else:
-            BLOCK_ROW = 16
             kernel_args["BLOCK_ROW"] = BLOCK_ROW
             _block_rms_norm_backward_kernel[grid](
                 dY,
