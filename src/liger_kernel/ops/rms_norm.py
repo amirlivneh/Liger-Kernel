@@ -446,28 +446,20 @@ _str_to_casting_mode = {
 }
 
 
-# Launch policies for CUDA, found by a genetic-programming search over decision trees
+# Backward launch policy for CUDA, found by a genetic-programming search over decision trees
 # (features: BLOCK_SIZE, row bytes, n_rows; leaves: row vs. blocked kernel, BLOCK_ROW,
-# num_warps, grid size) scored against measured kernel timings on RTX 4090 and H100 across
+# num_warps, grid size) scored against measured kernel timings on RTX 4090, H100 and A100 across
 # hidden sizes 64-16384, 512-262144 rows, bf16/fp32. Shapes where no tree beat the previous
-# heuristic on both GPUs keep it. One-row-per-program kernels are latency bound when rows are
-# short, and the backward kernel's per-row loop is too, so processing BLOCK_ROW rows per
-# program wins there regardless of n_rows.
-def _use_block_rms_norm_forward(X, n_rows, BLOCK_SIZE, row_mode):
-    if row_mode:
-        return False
-    if BLOCK_SIZE <= 256 and n_rows >= 4096 * 8:
-        return True
-    return X.device.type == "cuda" and BLOCK_SIZE * X.element_size() <= 512
-
-
+# heuristic on every GPU keep it. The one-row-per-iteration backward kernel is latency bound
+# for short rows, so processing BLOCK_ROW rows per iteration wins there regardless of n_rows.
 def _rms_norm_backward_launch_config(X, n_rows, BLOCK_SIZE, num_warps, row_mode):
     """Returns (BLOCK_ROW, num_warps); BLOCK_ROW is None for the one-row-per-iteration kernel."""
     if row_mode:
         return None, num_warps
     if X.device.type == "cuda":
         if BLOCK_SIZE <= 128:
-            return 32, 4
+            # 32 rows regress fp32 on A100 by ~8%; 16 rows is never slower than before on the GPUs measured.
+            return (32 if X.element_size() <= 2 else 16), 4
         if BLOCK_SIZE <= 2048:
             return (16 if BLOCK_SIZE * X.element_size() <= 1024 else 4), 4
         if BLOCK_SIZE <= 4096 and n_rows > 8192:
@@ -511,7 +503,7 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
     if X.device.type == "xpu":
         set_large_grf_mode(kernel_args)
     with device_context(X.device):
-        if not _use_block_rms_norm_forward(X, n_rows, BLOCK_SIZE, row_mode):
+        if BLOCK_SIZE > 256 or n_rows < 4096 * 8 or row_mode:
             _rms_norm_forward_kernel[(n_rows,)](
                 Y,
                 Y.stride(0),
