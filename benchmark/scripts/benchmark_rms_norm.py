@@ -42,15 +42,15 @@ def setup_rms_norm(input: SingleBenchmarkRunInput):
         seq_len = cfg["seq_len"]
         hidden_size = model_cfg.hidden_size
         dtype = model_cfg.dtype
+    elif cfg.get("qk_norm"):
+        # Per-head QK-norm (Qwen3, Gemma3, OLMo2, ...): every head's head_dim slice of each token is a row.
+        seq_len = input.x * cfg["num_attention_heads"]
+        hidden_size = cfg["head_dim"]
+        dtype = cfg["dtype"]
     else:
         seq_len = input.x
         hidden_size = cfg["hidden_size"]
         dtype = cfg["dtype"]
-
-    if cfg.get("qk_norm"):
-        # Per-head QK-norm (Qwen3, Gemma3, OLMo2, ...): every head's head_dim slice of each token is a row.
-        seq_len = seq_len * cfg["num_attention_heads"]
-        hidden_size = cfg["head_dim"]
 
     eps = cfg["eps"]
     x = torch.randn(
