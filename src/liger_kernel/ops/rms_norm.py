@@ -448,10 +448,11 @@ _str_to_casting_mode = {
 
 # Launch policies for CUDA, found by a genetic-programming search over decision trees
 # (features: BLOCK_SIZE, row bytes, n_rows; leaves: row vs. blocked kernel, BLOCK_ROW,
-# num_warps, grid size) scored against measured kernel timings across hidden sizes 64-16384,
-# 512-262144 rows, bf16/fp32. Shapes where no tree beat the previous heuristic keep it.
-# When the whole row fits in a few hundred bytes, the one-row-per-program kernels are
-# latency bound; processing BLOCK_ROW rows per program amortizes it regardless of n_rows.
+# num_warps, grid size) scored against measured kernel timings on RTX 4090 and H100 across
+# hidden sizes 64-16384, 512-262144 rows, bf16/fp32. Shapes where no tree beat the previous
+# heuristic on both GPUs keep it. One-row-per-program kernels are latency bound when rows are
+# short, and the backward kernel's per-row loop is too, so processing BLOCK_ROW rows per
+# program wins there regardless of n_rows.
 def _use_block_rms_norm_forward(X, n_rows, BLOCK_SIZE, row_mode):
     if row_mode:
         return False
@@ -464,10 +465,14 @@ def _rms_norm_backward_launch_config(X, n_rows, BLOCK_SIZE, num_warps, row_mode)
     """Returns (BLOCK_ROW, num_warps); BLOCK_ROW is None for the one-row-per-iteration kernel."""
     if row_mode:
         return None, num_warps
-    if X.device.type == "cuda" and BLOCK_SIZE <= 2048:
+    if X.device.type == "cuda":
         if BLOCK_SIZE <= 128:
             return 32, 4
-        return (16 if BLOCK_SIZE * X.element_size() <= 1024 else 4), 4
+        if BLOCK_SIZE <= 2048:
+            return (16 if BLOCK_SIZE * X.element_size() <= 1024 else 4), 4
+        if BLOCK_SIZE <= 4096 and n_rows > 8192:
+            # Not beyond 4096: a 4-row tile of 8192 columns spills registers and is several times slower.
+            return 4, 8
     if BLOCK_SIZE <= 256 and n_rows >= 4096 * 8:
         return 16, num_warps
     return None, num_warps
