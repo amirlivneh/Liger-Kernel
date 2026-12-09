@@ -1544,6 +1544,26 @@ def test_none_reduction_grad_matches_torch(in_place, reducer, BT, V):
     torch.testing.assert_close(grad, ref_input.grad, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+def test_non_contiguous_logits_grad_matches_torch(reduction):
+    # Logits whose last dim is not contiguous are copied inside forward, where grad mode is off.
+    # The gradient must still be computed into that copy instead of returning the raw logits.
+    torch.manual_seed(0)
+    BT, V = 64, 1000
+    logits = torch.randn(V, BT, device=device).t()
+    assert logits.stride(-1) != 1
+    target = torch.randint(0, V, (BT,), device=device)
+    target[::7] = -100
+
+    ref_input = logits.clone().requires_grad_(True)
+    F.cross_entropy(ref_input, target, reduction=reduction).sum().backward()
+
+    _input = logits.clone().requires_grad_(True)
+    liger_cross_entropy(_input, target, reduction=reduction).sum().backward()
+
+    torch.testing.assert_close(_input.grad, ref_input.grad, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.skipif(device != "cuda", reason="requires CUDA memory statistics")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("reducer", ["mean", "sum", "weighted_sum"])

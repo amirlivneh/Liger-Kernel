@@ -855,6 +855,9 @@ def cross_entropy_forward(
     BT, V = _input.shape
     _vec = 16 // _input.element_size()  # 128-bit vectorization width (8 bf16 / 4 fp32)
     assert V % _vec == 0, f"cutedsl CE needs V % {_vec} == 0 for {_input.dtype} (128-bit vectorized loads); got V={V}."
+    # Read before the copy below: forward runs with grad mode off, so a .contiguous() copy
+    # never requires grad and the kernel would skip writing the gradient into it.
+    has_grad = bool(_input.requires_grad)
     if _input.stride(-1) != 1:
         _input = _input.contiguous()
     if target.stride(-1) != 1:
@@ -907,8 +910,6 @@ def cross_entropy_forward(
     else:
         inv_n_loss = 1.0
         inv_n_z = 1.0
-    has_grad = bool(_input.requires_grad)
-
     _launch_ce_fwd(
         _input,
         target,
