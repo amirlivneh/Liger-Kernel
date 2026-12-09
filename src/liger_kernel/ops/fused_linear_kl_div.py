@@ -8,6 +8,7 @@ import triton.language as tl
 from packaging.version import Version
 
 from liger_kernel.backends import dispatch
+from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
@@ -53,6 +54,7 @@ def _kl_div_kernel(
     X_stride,
     Q_ptr,  # [BT, V] target probabilities
     Q_stride,
+    Q_rows_ptr,  # [n_rows] target row of each logits row (read only when HAS_Q_ROWS)
     loss_ptr,  # [BT], per-row loss (already scaled by reduction)
     loss_stride,
     label_ptr,
@@ -63,10 +65,14 @@ def _kl_div_kernel(
     scale,  # pre-computed reduction scale fused into loss and gradients
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
+    HAS_Q_ROWS: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     X_ptr += pid * X_stride
-    Q_ptr += pid * Q_stride
+    if HAS_Q_ROWS:
+        Q_ptr += tl.load(Q_rows_ptr + pid).to(tl.int64) * Q_stride
+    else:
+        Q_ptr += pid * Q_stride
     loss_ptr += pid * loss_stride
     label_ptr += pid
 
@@ -189,7 +195,6 @@ def fused_linear_kl_div_forward(
     inc_factor = triton.cdiv(V, _CHUNK_MEM_CONST * H)
     chunk_size = triton.next_power_of_2(triton.cdiv(BT, inc_factor))
     chunk_size = min(chunk_size, BT)  # a single chunk covers BT when the budget allows; never exceed BT
-    num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
 
     if accum_dtype is None:
         grad_weight = torch.zeros_like(student_weight, device=device) if student_weight.requires_grad else None
@@ -197,14 +202,27 @@ def fused_linear_kl_div_forward(
         grad_weight = (
             torch.zeros_like(student_weight, dtype=accum_dtype, device=device) if student_weight.requires_grad else None
         )
-    grad_input = torch.zeros_like(student_input)
-    # we use fp32 for the per-row loss accumulator
-    loss_1d = torch.zeros((BT,), dtype=torch.float32, device=device)
-
+    # Rows whose label is ignore_index add nothing to the loss or the gradients, so
+    # outside torch.compile the GEMMs run only on the other rows (kept_rows). The
+    # chunk size still comes from all BT rows, so the logits memory budget is unchanged.
+    kept_rows = None
     if has_label:
-        n_non_ignore = (shift_labels != ignore_index).sum().item()
+        if _is_compiling():
+            n_non_ignore = (shift_labels != ignore_index).sum().item()
+        else:
+            kept_rows = (shift_labels != ignore_index).nonzero().squeeze(1)
+            n_non_ignore = kept_rows.numel()
+            if n_non_ignore == BT:
+                kept_rows = None
     else:
         n_non_ignore = BT
+    n_rows = BT if kept_rows is None else n_non_ignore
+    num_chunks = triton.cdiv(n_rows, chunk_size)
+
+    # Every row of grad_input is written below unless rows are skipped.
+    grad_input = torch.empty_like(student_input) if kept_rows is None else torch.zeros_like(student_input)
+    # we use fp32 for the per-row loss accumulator
+    loss_1d = torch.zeros((BT,), dtype=torch.float32, device=device)
 
     # Pre-compute reduction scale (fused into the kernel; matches torch.nn.KLDivLoss semantics)
     if n_non_ignore == 0:
@@ -218,11 +236,22 @@ def fused_linear_kl_div_forward(
 
     for chunk_id in range(num_chunks):
         start_idx = chunk_id * chunk_size
-        end_idx = min((chunk_id + 1) * chunk_size, BT)
+        end_idx = min((chunk_id + 1) * chunk_size, n_rows)
 
         # chunk the inputs, shape: chunk_size x H / chunk_size x V
-        input_chunk = student_input[start_idx:end_idx]
-        target_chunk = target[start_idx:end_idx]
+        if kept_rows is None:
+            rows = None
+            input_chunk = student_input[start_idx:end_idx]
+            target_chunk = target[start_idx:end_idx]
+            chunk_labels = shift_labels[start_idx:end_idx] if has_label else None
+            target_kwargs = {}
+        else:
+            # Only non-ignored rows; the kernel reads their target rows in place.
+            rows = kept_rows[start_idx:end_idx]
+            input_chunk = student_input.index_select(0, rows)
+            target_chunk = target
+            chunk_labels = None
+            target_kwargs = {"target_rows": rows}
 
         # shape: chunk_size x V. The GEMM output keeps its native precision in
         # HBM; the FP32 upcast, temperature scaling, log-softmax and the
@@ -235,7 +264,6 @@ def fused_linear_kl_div_forward(
         # up automatically. The Triton primitive writes dx in place into
         # logits_chunk; other impls may return a fresh tensor, so rebind either
         # way.
-        chunk_labels = shift_labels[start_idx:end_idx] if has_label else None
         loss_rows, logits_chunk = dispatch(
             "kl_loss_and_grad",
             logits_chunk,
@@ -245,11 +273,16 @@ def fused_linear_kl_div_forward(
             temperature,
             eps,
             scale,
+            **target_kwargs,
         )
-        loss_1d[start_idx:end_idx] = loss_rows
 
         # logits_chunk now holds dL/dlogits, shape: chunk_size x V
-        grad_input[start_idx:end_idx] = logits_chunk @ student_weight
+        if rows is None:
+            loss_1d[start_idx:end_idx] = loss_rows
+            grad_input[start_idx:end_idx] = logits_chunk @ student_weight
+        else:
+            loss_1d.index_copy_(0, rows, loss_rows)
+            grad_input.index_copy_(0, rows, logits_chunk @ student_weight)
 
         if grad_weight is not None:
             grad_logits_t = logits_chunk.t()
