@@ -11,6 +11,7 @@ from test.utils import set_seed
 from test.utils import supports_bfloat16
 from torch.nn import CrossEntropyLoss
 
+from liger_kernel.functional import cross_entropy
 from liger_kernel.ops import LigerCrossEntropyFunction
 from liger_kernel.ops.cross_entropy import cross_entropy_forward
 from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
@@ -1356,6 +1357,17 @@ def test_dominant_target_does_not_collapse(reduction, dtype, rtol):
     assert_cross_entropy_does_not_collapse(
         lambda x, y, reduction: liger_cross_entropy(x, y, reduction=reduction), dtype, rtol, device, reduction
     )
+
+
+@pytest.mark.parametrize("offset", [-(2**20), 2**20])
+def test_triton_cross_entropy_is_invariant_to_common_logit_shift(offset):
+    logits = torch.tensor([[0.0, 0.0, 0.0], [-1.0, 0.0, 2.0], [20.0, 0.0, -1.0]], dtype=torch.float32)
+    targets = torch.tensor([0, 1, 0])
+    # Use an FP64 reference to preserve the small loss of the dominant target.
+    expected = F.cross_entropy(logits.double(), targets, reduction="none").to(device=device, dtype=logits.dtype)
+    actual, *_ = cross_entropy((logits + offset).to(device), targets.to(device), reduction="none", impl="nvidia-triton")
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=0)
 
 
 _LOSS_DTYPE_SHAPES = [(512, 4096), (256, 32001)]
