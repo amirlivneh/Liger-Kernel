@@ -93,6 +93,7 @@ def kl_loss_and_grad_triton(
     eps: float,
     scale: float,
     *,
+    target_rows: Optional[torch.Tensor] = None,
     mode: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-row loss + dL/dlogits for one chunk of the fused-linear KL.
@@ -112,6 +113,10 @@ def kl_loss_and_grad_triton(
         eps: clamp for the target before the log (0 * log 0 = 0).
         scale: pre-computed reduction scale (caller's job), fused into both
             the loss and the gradients.
+        target_rows: optional ``(chunk_BT,)`` int64 row indices into
+            ``target_chunk``; row ``i`` of ``logits_chunk`` is compared with
+            ``target_chunk[target_rows[i]]``. Lets the caller skip rows without
+            copying the target.
 
     Returns:
         ``(loss_rows, dx)`` where ``loss_rows.shape == (chunk_BT,)`` (fp32,
@@ -133,6 +138,7 @@ def kl_loss_and_grad_triton(
         X_stride=logits_chunk.stride(-2),
         Q_ptr=target_chunk,
         Q_stride=target_chunk.stride(-2),
+        Q_rows_ptr=target_rows if target_rows is not None else label_arg,  # dummy ptr if unused
         loss_ptr=loss_rows,
         loss_stride=loss_rows.stride(0),
         label_ptr=label_arg,  # dummy ptr if no label
@@ -143,6 +149,7 @@ def kl_loss_and_grad_triton(
         scale=scale,
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_LABEL=has_label,
+        HAS_Q_ROWS=target_rows is not None,
         num_warps=get_num_warps(BLOCK_SIZE),
     )
     return loss_rows, logits_chunk

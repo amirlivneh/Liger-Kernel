@@ -166,3 +166,54 @@ def test_fused_linear_kl_default_path_dispatches_inner_kl(monkeypatch):
     flkl_ops.LigerFusedLinearKLDivFunction.apply(student_input, student_weight, target).backward()
 
     assert observed_ops, "fused_linear_kl_div must dispatch its inner kernel as 'kl_loss_and_grad'"
+
+
+def test_kl_loss_and_grad_target_rows():
+    """With target_rows, logits row i is scored against target[target_rows[i]]."""
+    if "nvidia-triton" not in available_backends("kl_loss_and_grad"):
+        pytest.skip("Triton kl_loss_and_grad backend not registered")
+    BT, V = 16, 1000
+    g = torch.Generator(device="cpu").manual_seed(0)
+    target = torch.softmax(torch.randn(BT, V, generator=g), dim=-1).to("cuda")
+    rows = torch.tensor([1, 4, 5, 11, 15], device="cuda")
+    logits = torch.randn(rows.numel(), V, generator=g).to("cuda")
+    logits_ref = logits.clone()
+
+    loss_rows, dx = dispatch(
+        "kl_loss_and_grad", logits, target, None, -100, 1.3, 1e-10, 0.25, target_rows=rows, backend="nvidia-triton"
+    )
+    loss_rows_ref, dx_ref = _kl_loss_and_grad_ref(logits_ref, target[rows], None, -100, 1.3, 1e-10, 0.25)
+
+    torch.testing.assert_close(loss_rows, loss_rows_ref, **_TOLERANCES[torch.float32])
+    torch.testing.assert_close(dx, dx_ref, **_TOLERANCES[torch.float32])
+
+
+@pytest.mark.parametrize("ignored_fraction", [0.0, 0.3, 0.8, 1.0])
+@pytest.mark.parametrize("weight_requires_grad", [True, False])
+def test_fused_linear_kl_skipped_rows_match_full_pass(monkeypatch, ignored_fraction, weight_requires_grad):
+    """Skipping ignored rows gives the same loss and gradients as running every row through the GEMMs."""
+    # V > 16 * H makes chunk_size BT / 4, so whole chunks can be skipped.
+    BT, H, V = 256, 64, 4096
+    g = torch.Generator(device="cpu").manual_seed(0)
+    x = torch.randn(BT, H, generator=g).to("cuda")
+    w = (torch.randn(V, H, generator=g) / H**0.5).to("cuda")
+    target = torch.softmax(torch.randn(BT, V, generator=g), dim=-1).to("cuda")
+    labels = torch.randint(0, V, (BT,), generator=g)
+    labels[torch.randperm(BT, generator=g)[: int(BT * ignored_fraction)]] = -100
+    labels = labels.to("cuda")
+
+    def run(full_pass):
+        monkeypatch.setattr(flkl_ops, "_is_compiling", lambda: full_pass)
+        xi = x.clone().requires_grad_()
+        wi = w.clone().requires_grad_(weight_requires_grad)
+        loss = flkl_ops.LigerFusedLinearKLDivFunction.apply(xi, wi, target, labels, "batchmean", -100, 2.0)
+        loss.backward()
+        return loss.detach(), xi.grad, wi.grad
+
+    skipped, full = run(False), run(True)
+    for a, b in zip(skipped, full):
+        if b is None:
+            assert a is None
+        else:
+            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-4)
+    assert torch.all(skipped[1][labels == -100] == 0)
